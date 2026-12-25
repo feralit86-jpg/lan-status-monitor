@@ -20,62 +20,80 @@ Python 3.x, **только стандартная библиотека** — с�
 
 ## Установка
 
-    git clone https://github.com/feralit86-jpg/lan-status-monitor.git
-    cd lan-status-monitor
+```powershell
+git clone https://github.com/feralit86-jpg/lan-status-monitor.git
+cd lan-status-monitor
+```
 
 Сторонние пакеты не нужны — запускайте сразу.
 
 ## Быстрый старт
 
-1. Скопируйте пример конфига:
+1. Скопируйте пример конфига и поправьте под свою сеть:
 
-    copy devices.example.json devices.json
+```powershell
+copy devices.example.json devices.json
+```
 
-   Внутри — список устройств:
+Внутри — список устройств:
 
-    [
-      {"name": "router",  "ip": "192.168.1.1"},
-      {"name": "nas",     "ip": "192.168.1.10"}
-    ]
+```json
+[
+  {"name": "router",  "ip": "192.168.1.1"},
+  {"name": "nas",     "ip": "192.168.1.10"},
+  {"name": "printer", "hostname": "hp-laserjet.local"}
+]
+```
 
 2. Проверьте список:
 
-    python main.py --check
+```powershell
+python main.py --check
+```
 
-   Ожидаемый вывод:
+Ожидаемый вывод:
 
-    Имя                    Адрес            Статус      мс
-    ---------------------------------------------------------
-    router                 192.168.1.1      ONLINE       1
-    nas                    192.168.1.10     OFFLINE
+```text
+Имя                    Адрес            Статус      мс
+---------------------------------------------------------
+router                 192.168.1.1      ONLINE       1
+nas                    192.168.1.10     OFFLINE
+printer                hp-laserjet.local ONLINE      12
+```
 
 ## Использование
 
 ### CLI (argparse)
 
-    python main.py                        # интерактивное меню
-    python main.py --scan                 # однократный скан /24
-    python main.py --check                # проверить список из devices.json
-    python main.py --check --interval 60  # периодически раз в минуту
-    python main.py --stats                # статистика за всю историю
-    python main.py --version              # версия
-    python main.py --help                 # справка
+```powershell
+python main.py                        # интерактивное меню
+python main.py --scan                 # однократный скан /24
+python main.py --check                # проверить список из devices.json
+python main.py --check --interval 60  # периодически раз в минуту
+python main.py --stats                # статистика за всю историю
+python main.py --version              # версия
+python main.py --help                 # справка
+```
 
 Свои пути к файлам:
 
-    python main.py --check --config my_devices.json --history my_history.csv
+```powershell
+python main.py --check --config my_devices.json --history my_history.csv
+```
 
 ### Интерактивное меню
 
-    1. Сканировать сеть /24
-    2. Проверить список из конфига
-    3. Показать историю
-    4. Показать статистику
-    0. Выход
+```text
+  1. Сканировать сеть /24
+  2. Проверить список из конфига
+  3. Показать историю
+  4. Показать статистику
+  0. Выход
+```
 
 ## Форматы файлов
 
-### `devices.json` — входной список
+### devices.json — входной список (F-01)
 
 Массив объектов. У каждого — `name` и хотя бы одно из `ip` / `hostname`.
 
@@ -85,34 +103,38 @@ Python 3.x, **только стандартная библиотека** — с�
 | `ip`       | *           | IPv4-адрес                      |
 | `hostname` | *           | Имя хоста (если нет IP)         |
 
-\* Нужно указать хотя бы одно из двух.
+`*` — нужно указать хотя бы одно из двух.
 
-### `history.csv` — история проверок
+### history.csv — история проверок (F-06)
 
 Создаётся автоматически при первом `--check`. Колонки:
 
-    timestamp,name,ip,status,ms
-    2026-12-25 13:08:15,router,192.168.1.1,ONLINE,1
-    2026-12-25 13:08:15,nas,192.168.1.10,OFFLINE,
+```csv
+timestamp,name,ip,status,ms
+2026-12-25 13:08:15,router,192.168.1.1,ONLINE,1
+2026-12-25 13:08:15,nas,192.168.1.10,OFFLINE,
+```
 
 ## Структура проекта
 
-    lan-status-monitor/
-      main.py                  # весь код
-      devices.example.json     # пример конфига
-      README.md
-      .gitignore
-      docs/                    # документация
-        BUGS.md
-        PRODUCT_DESCRIPTION.md
-        USER_GUIDE.md
-      screenshots/             # скриншоты работы
+```text
+lan-status-monitor/
+  main.py                  # весь код
+  devices.example.json     # пример конфига
+  README.md
+  .gitignore
+  docs/                    # документация
+    BUGS.md
+    PRODUCT_DESCRIPTION.md
+    USER_GUIDE.md
+  screenshots/             # скриншоты работы
+```
 
 ## Документация
 
-- docs/PRODUCT_DESCRIPTION.md — описание продукта
-- docs/USER_GUIDE.md — руководство пользователя
-- docs/BUGS.md — известные ограничения
+- [docs/PRODUCT_DESCRIPTION.md](docs/PRODUCT_DESCRIPTION.md) — описание продукта
+- [docs/USER_GUIDE.md](docs/USER_GUIDE.md) — руководство пользователя
+- [docs/BUGS.md](docs/BUGS.md) — известные ограничения
 
 ## Известные ограничения
 
