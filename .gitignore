@@ -2,6 +2,7 @@
 venv/
 env/
 ENV/
+history.csv
 
 __pycache__/
 *.py[cod]
