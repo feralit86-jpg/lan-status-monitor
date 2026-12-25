@@ -1,10 +1,27 @@
-## Быстрый старт
+# LAN Status Monitor
 
-1. Установите Python 3.9 или новее: https://www.python.org/downloads/
-2. Скачайте репозиторий (Code → Download ZIP) или клонируйте:
-   git clone https://github.com/feralit86-jpg/lan-status-monitor.git
-3. Откройте папку в PyCharm или VS Code.
-4. Запустите:
-   - в PyCharm: правой кнопкой по main.py → Run 'main'
-   - или в терминале: python main.py
-5. Готово. Через 3–10 секунд появится таблица.
+Консольная утилита для мониторинга доступности устройств в локальной сети.
+Python 3.x, **только стандартная библиотека** — сторонние пакеты не требуются.
+
+Реализована по ТЗ (F-01…F-09, NF-01…NF-05) в рамках учебной практики.
+
+## Возможности
+
+- 🔍 **Скан /24** — ping + ARP + TCP + reverse-DNS + OUI-справочник производителей
+- 📋 **Проверка списка из `devices.json`** — F-01…F-05
+- 📈 **История проверок** в `history.csv` — F-06
+- 📊 **Статистика** доступности по каждому устройству — F-07
+- 🔔 **Уведомления** при смене статуса `ONLINE → OFFLINE` — F-08
+- ⏱️ **Периодический запуск** с настраиваемым интервалом — F-09
+- 🖥️ **Два интерфейса**: интерактивное меню и CLI на `argparse`
+
+## Требования
+
+- Python 3.8+
+- Windows 10/11 (полная поддержка) или Linux (`--check`, `--stats`, `--interval`)
+
+## Установка
+
+```powershell
+git clone https://github.com/feralit86-jpg/lan-status-monitor.git
+cd lan-status-monitor
