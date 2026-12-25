@@ -93,7 +93,7 @@ python main.py --check --config my_devices.json --history my_history.csv
 
 ## Форматы файлов
 
-### devices.json — входной список (F-01)
+### devices.json — входной список
 
 Массив объектов. У каждого — `name` и хотя бы одно из `ip` / `hostname`.
 
@@ -105,7 +105,7 @@ python main.py --check --config my_devices.json --history my_history.csv
 
 `*` — нужно указать хотя бы одно из двух.
 
-### history.csv — история проверок (F-06)
+### history.csv — история проверок
 
 Создаётся автоматически при первом `--check`. Колонки:
 
