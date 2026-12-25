@@ -20,7 +20,7 @@ Python 3.x, **только стандартная библиотека** — с�
 
 ## Установка
 
-```powershell
+``` powershell
 git clone https://github.com/feralit86-jpg/lan-status-monitor.git
 cd lan-status-monitor
 ```
