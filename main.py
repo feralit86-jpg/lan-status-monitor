@@ -1,21 +1,43 @@
 """
-LAN Status Monitor  v0.3
-Сканирует локальную сеть /24 и выводит все обнаруженные устройства
-в виде таблицы. Использует только стандартную библиотеку Python
-и системные утилиты Windows (ipconfig, route, ping, arp).
+LAN Status Monitor  v0.4
+Сканер локальной сети /24 и монитор списка устройств.
+
+Возможности:
+  - Скан /24: ping + ARP + TCP + reverse DNS + OUI-справочник.
+  - Проверка списка из devices.json (F-01, F-02, F-03, F-04, F-05).
+  - История в history.csv (F-06).
+  - Статистика доступности (F-07).
+  - Уведомления при смене статуса (F-08).
+  - Периодический запуск (F-09).
+  - Интерактивное меню и CLI (argparse).
+
+Только стандартная библиотека Python 3.x.
 """
 
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import csv
+import datetime
+import json
 import os
 import re
-import sys
 import socket
-import datetime
-import threading
 import subprocess
-import concurrent.futures
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import NamedTuple, Optional
 
 
 # ═══════════════════════════════ Конфигурация ════════════════════════════════
+
+VERSION = 'v0.4'
+
+DEFAULT_CONFIG  = 'devices.json'
+DEFAULT_HISTORY = 'history.csv'
 
 PING_TIMEOUT_MS = 500        # таймаут одного ping-пакета
 PING_WORKERS    = 60         # потоков для ping-скана
@@ -26,6 +48,7 @@ TCP_PORTS       = (80, 443, 445, 22, 8080, 3389, 135, 139, 53, 8443)
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == 'win32' else 0
 TIME_RE = re.compile(r'([=<])\s*(\d+)\s*(?:мс|ms)', re.IGNORECASE)
+IPV4_RE = re.compile(r'^(?:\d{1,3}\.){3}\d{1,3}$')
 
 # Адаптеры, которые НЕ являются реальным подключением к LAN
 VIRTUAL_ADAPTER_KEYWORDS = (
@@ -58,9 +81,40 @@ OUI_VENDORS = {
 }
 
 
+# ═══════════════════════════════ Модели данных ═══════════════════════════════
+
+@dataclass
+class Device:
+    """Устройство, найденное в сети или заданное в конфиге."""
+    name:     str = ''
+    ip:       Optional[str] = None
+    hostname: Optional[str] = None
+    mac:      Optional[str] = None
+    method:   str = 'ping'           # ping | self | tcp:<port> | arp
+    ms:       Optional[str] = None
+
+
+@dataclass
+class CheckResult:
+    """Результат одной проверки устройства (для таблицы и истории)."""
+    timestamp: str
+    name:      str
+    address:   str                    # IP или hostname — как задано в конфиге
+    status:    str                    # ONLINE | OFFLINE
+    ms:        str = ''
+
+
+class PingResult(NamedTuple):
+    """Результат ping_host — можно распаковывать как кортеж."""
+    address:  str
+    ok:       bool
+    ms:       Optional[str]
+    hostname: Optional[str]
+
+
 # ═══════════════════════════ Кодировка консоли ═══════════════════════════════
 
-def setup_console():
+def setup_console() -> None:
     """UTF-8 для консоли — иначе Unicode-рамка развалится в кракозябры."""
     if sys.platform == 'win32':
         try:
@@ -75,7 +129,7 @@ def setup_console():
 
 # ═══════════════════════════ Системные команды ══════════════════════════════
 
-def run_cmd(args, timeout=10):
+def run_cmd(args: list[str], timeout: int = 10) -> str:
     """Запускает команду и возвращает stdout в cp866 (OEM русской Windows)."""
     try:
         r = subprocess.run(
@@ -89,23 +143,23 @@ def run_cmd(args, timeout=10):
 
 # ═══════════════════════ Определение основного адаптера ══════════════════════
 
-def is_virtual_adapter(name):
+def is_virtual_adapter(name: str) -> bool:
     return any(k in name.lower() for k in VIRTUAL_ADAPTER_KEYWORDS)
 
 
-def is_virtual_ip(ip):
+def is_virtual_ip(ip: str) -> bool:
     return any(ip.startswith(p) for p in VIRTUAL_IP_PREFIXES)
 
 
-def _route_default_metrics():
+def _route_default_metrics() -> dict[str, int]:
     """{IP-интерфейса: метрика} из таблицы маршрутов по умолчанию."""
-    metrics = {}
+    metrics: dict[str, int] = {}
     for line in run_cmd(['route', 'print', '0.0.0.0']).splitlines():
         parts = line.split()
         if (len(parts) >= 5
                 and parts[0] == '0.0.0.0'
                 and parts[1] == '0.0.0.0'
-                and re.fullmatch(r'\d{1,3}(?:\.\d{1,3}){3}', parts[3])):
+                and IPV4_RE.match(parts[3])):
             try:
                 metrics[parts[3]] = int(parts[4])
             except ValueError:
@@ -113,14 +167,14 @@ def _route_default_metrics():
     return metrics
 
 
-def get_local_ip():
+def get_local_ip() -> tuple[Optional[str], Optional[str]]:
     """Возвращает (ip, имя_адаптера) основного физического интерфейса.
 
     Отбрасывает VPN и виртуальные адаптеры, а из оставшихся выбирает
     тот, у которого наименьшая метрика в таблице маршрутов по умолчанию.
     """
     out = run_cmd(['ipconfig', '/all'])
-    candidates = []
+    candidates: list[tuple[str, str]] = []
 
     for block in re.split(r'(?m)^(?=\S)', out):
         lines = block.splitlines()
@@ -167,11 +221,11 @@ def get_local_ip():
 
 # ═══════════════════════════ Проверка одного хоста ═══════════════════════════
 
-def reverse_dns(ip, timeout=DNS_TIMEOUT):
+def reverse_dns(ip: str, timeout: float = DNS_TIMEOUT) -> Optional[str]:
     """IP → hostname с жёстким таймаутом (в отдельном daemon-потоке)."""
-    result = [None]
+    result: list[Optional[str]] = [None]
 
-    def worker():
+    def worker() -> None:
         try:
             result[0] = socket.gethostbyaddr(ip)[0]
         except (socket.herror, socket.gaierror, OSError):
@@ -183,18 +237,19 @@ def reverse_dns(ip, timeout=DNS_TIMEOUT):
     return result[0]
 
 
-def ping_host(ip):
-    """(ip, online, ms_str|None, hostname|None).
+def ping_host(address: str) -> PingResult:
+    """Пингует адрес (IP или hostname).
 
     Без флага -a: reverse-DNS делаем сами с коротким таймаутом,
     иначе ping «висит» на медленном DNS и не успевает вывести TTL=.
+    Reverse-DNS вызывается только если адрес — IP.
     """
     out = run_cmd(
-        ['ping', '-n', '1', '-w', str(PING_TIMEOUT_MS), ip],
+        ['ping', '-n', '1', '-w', str(PING_TIMEOUT_MS), address],
         timeout=PING_TIMEOUT_MS // 1000 + 2,
     )
     if 'TTL=' not in out.upper():
-        return ip, False, None, None
+        return PingResult(address, False, None, None)
 
     m = TIME_RE.search(out)
     if m:
@@ -202,10 +257,11 @@ def ping_host(ip):
     else:
         ms = '—'
 
-    return ip, True, ms, reverse_dns(ip)
+    hostname = reverse_dns(address) if IPV4_RE.match(address) else address
+    return PingResult(address, True, ms, hostname)
 
 
-def tcp_check(ip):
+def tcp_check(ip: str) -> Optional[int]:
     """Первый открытый TCP-порт из TCP_PORTS или None."""
     for port in TCP_PORTS:
         try:
@@ -218,9 +274,9 @@ def tcp_check(ip):
     return None
 
 
-def get_arp_table():
+def get_arp_table() -> dict[str, str]:
     """{ip: mac} из arp -a."""
-    table = {}
+    table: dict[str, str] = {}
     pat = r'(\d{1,3}(?:\.\d{1,3}){3})\s+([0-9a-fA-F]{2}(?:[-:][0-9a-fA-F]{2}){5})'
     for line in run_cmd(['arp', '-a']).splitlines():
         m = re.search(pat, line)
@@ -232,24 +288,27 @@ def get_arp_table():
     return table
 
 
-# ════════════════════════════ Сбор устройств ═════════════════════════════════
+# ════════════════════════════ Сбор устройств (скан /24) ══════════════════════
 
-def collect_devices(prefix, local_ip):
-    """Возвращает {ip: info} для всех найденных устройств в подсети prefix."""
+def collect_devices(prefix: str, local_ip: Optional[str]) -> dict[str, Device]:
+    """Возвращает {ip: Device} для всех найденных устройств в подсети prefix."""
     ips = [f'{prefix}.{i}' for i in range(1, 255)]
-    devices = {}
+    devices: dict[str, Device] = {}
 
     # 1. Ping-скан
     with concurrent.futures.ThreadPoolExecutor(max_workers=PING_WORKERS) as ex:
-        futs = [ex.submit(ping_host, ip) for ip in ips]
-        for f in concurrent.futures.as_completed(futs):
+        futures = [ex.submit(ping_host, ip) for ip in ips]
+        for f in concurrent.futures.as_completed(futures):
             try:
-                ip, ok, ms, name = f.result()
+                res = f.result()
             except Exception:
                 continue
-            if ok:
-                devices[ip] = {'method': 'ping', 'ms': ms,
-                               'name': name, 'mac': None}
+            if res.ok:
+                devices[res.address] = Device(
+                    name=res.hostname or '',
+                    method='ping',
+                    ms=res.ms,
+                )
 
     # 2. ARP-таблица — после ping-скана она уже наполнена
     arp = {ip: mac for ip, mac in get_arp_table().items()
@@ -258,78 +317,74 @@ def collect_devices(prefix, local_ip):
     # 3. TCP-скан тех, кто есть в ARP, но не ответил на ping
     candidates = [ip for ip in arp if ip not in devices]
     with concurrent.futures.ThreadPoolExecutor(max_workers=TCP_WORKERS) as ex:
-        futs = {ex.submit(tcp_check, ip): ip for ip in candidates}
-        for f in concurrent.futures.as_completed(futs):
-            ip = futs[f]
+        futures = {ex.submit(tcp_check, ip): ip for ip in candidates}
+        for f in concurrent.futures.as_completed(futures):
+            ip = futures[f]
             try:
                 port = f.result()
             except Exception:
                 port = None
             method = f'tcp:{port}' if port else 'arp'
-            devices[ip] = {'method': method, 'ms': None,
-                           'name': None, 'mac': arp[ip]}
+            devices[ip] = Device(mac=arp[ip], method=method)
 
     # Подставим MAC тем, кому он ещё не назначен
     for ip, d in devices.items():
-        if d['mac'] is None and ip in arp:
-            d['mac'] = arp[ip]
+        if d.mac is None and ip in arp:
+            d.mac = arp[ip]
 
     # Свой ПК — принудительно: в своей ARP-таблице он не появляется
     if local_ip and local_ip.startswith(prefix + '.'):
         hostname = socket.gethostname()
         if local_ip in devices:
-            devices[local_ip]['name'] = hostname
+            devices[local_ip].name = hostname
         else:
-            devices[local_ip] = {'method': 'self', 'ms': '<1',
-                                 'name': hostname, 'mac': None}
+            devices[local_ip] = Device(name=hostname, method='self', ms='<1')
 
     return devices
 
 
 # ════════════════════════════ Идентификация ══════════════════════════════════
 
-def is_randomized_mac(mac):
+def is_randomized_mac(mac: Optional[str]) -> bool:
     """Locally administered MAC (второй hex-символ 2/6/A/E) — обычно телефон."""
     if not mac or '-' not in mac:
         return False
     return mac.split('-')[0][1].lower() in '26ae'
 
 
-def device_label(d):
+def device_label(d: Device) -> str:
     """Человекочитаемое имя для колонки «Устройство»."""
-    if d.get('name'):
-        return d['name']
-    mac = d.get('mac')
-    if not mac:
+    if d.name:
+        return d.name
+    if not d.mac:
         return '—'
-    if is_randomized_mac(mac):
+    if is_randomized_mac(d.mac):
         return '— (random MAC)'
-    return OUI_VENDORS.get(mac[:8], mac)
+    return OUI_VENDORS.get(d.mac[:8], d.mac)
 
 
-def ip_key(ip):
+def ip_key(ip: str) -> tuple[int, ...]:
     return tuple(int(p) for p in ip.split('.'))
 
 
-# ══════════════════════════════ Отрисовка ════════════════════════════════════
+def sort_key_ip_or_name(s: str) -> tuple[int, object]:
+    """Сортировка по IP, если это IP; иначе — по строке."""
+    if IPV4_RE.match(s):
+        return (0, ip_key(s))
+    return (1, s)
 
 
-INNER = 61
+# ══════════════════════════════ Отрисовка таблицы ════════════════════════════
 
+INNER = 80
 COLS_BASE = [(3, 'right'), (18, 'left'), (16, 'left'), (8, 'center'), (5, 'right')]
+WEIGHTS   = [0, 2, 1, 0, 0]      # № Устр Адрес Стат мс — «жадность» колонок
 
-def _distribute(inner, cols):
+
+def _distribute(inner: int, cols: list[tuple[int, str]]) -> list[tuple[int, str]]:
     """Распределяет ширину с весами: маленькие колонки не раздуваются."""
     target = inner - 2 - (len(cols) - 1) - 2
-
-    # Веса: сколько «жадности» у колонки к лишним символам.
-    # 0 = фиксированная ширина
-    WEIGHTS = [0, 2, 1, 0, 0]
-    #       № Устр Адрес Стат мс
-
     base = [w for w, _ in cols]
-    fixed = sum(b for b, wt in zip(base, WEIGHTS) if wt == 0)
-    flex  = sum(b for b, wt in zip(base, WEIGHTS) if wt != 0)
     total_weight = sum(WEIGHTS)
 
     diff = target - sum(base)
@@ -338,16 +393,15 @@ def _distribute(inner, cols):
     if diff < 0:
         raise ValueError(f'INNER={inner} слишком мал: минимум {sum(base) + 8}')
 
-    out = []
+    out: list[tuple[int, str]] = []
     leftover = diff
     for i, ((w, a), wt) in enumerate(zip(cols, WEIGHTS)):
         if wt == 0:
-            out.append((w, a))                    # фиксированная
+            out.append((w, a))
         else:
-            add = diff * wt // total_weight       # пропорционально весу
+            add = diff * wt // total_weight
             out.append((w + add, a))
             leftover -= add
-    # остаток — первой гибкой колонке
     for i, wt in enumerate(WEIGHTS):
         if wt != 0:
             w, a = out[i]
@@ -355,18 +409,18 @@ def _distribute(inner, cols):
             break
     return out
 
-COLS = _distribute(INNER, COLS_BASE)
 
+COLS  = _distribute(INNER, COLS_BASE)
 B_TOP = '╔' + '═' * INNER + '╗'
 B_SEP = '╠' + '═' * INNER + '╣'
 B_BOT = '╚' + '═' * INNER + '╝'
 
 
-def text_row(text):
+def text_row(text: str) -> str:
     return '║' + str(text).center(INNER)[:INNER] + '║'
 
 
-def cells_row(values):
+def cells_row(values: list[object]) -> str:
     parts = []
     for (w, align), v in zip(COLS, values):
         v = str(v)
@@ -380,21 +434,20 @@ def cells_row(values):
     return '║' + body + '║'
 
 
-def _status_of(d):
+def _status_of(d: Device) -> tuple[str, str, str]:
     """(status_str, ms_str, category) для строки таблицы."""
-    method = d['method']
-    if method == 'ping':
-        return 'ONLINE', d['ms'] or '—', 'online'
-    if method == 'self':
-        return 'ONLINE', '<1', 'online'
-    if method.startswith('tcp:'):
-        return 'TCP:' + method.split(':')[1], '—', 'tcp'
+    if d.method == 'ping':
+        return 'ONLINE', d.ms or '—', 'online'
+    if d.method == 'self':
+        return 'ONLINE', d.ms or '<1', 'online'
+    if d.method.startswith('tcp:'):
+        return 'TCP:' + d.method.split(':', 1)[1], '—', 'tcp'
     return 'ARP', '—', 'arp'
 
 
-def render(devices):
+def render(devices: dict[str, Device]) -> None:
     print(B_TOP)
-    print(text_row('LAN Status Monitor  v0.3'))
+    print(text_row(f'LAN Status Monitor  {VERSION}'))
     print(text_row('Проверка: ' + datetime.datetime.now().strftime('%d-%m-%Y %H:%M:%S')))
     print(B_SEP)
     print(cells_row(['#', 'Устройство', 'Адрес', 'Статус', 'мс']))
@@ -421,26 +474,286 @@ def render(devices):
     print(B_BOT)
 
 
+# ═══════════════════ Конфиг, история, статистика (F-01, F-06, F-07) ══════════
+
+def load_devices(path: str = DEFAULT_CONFIG) -> list[Device]:
+    """F-01: читает список устройств из JSON."""
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding='utf-8') as f:
+        data = json.load(f)
+    items = data.get('devices', data) if isinstance(data, dict) else data
+    return [
+        Device(
+            name=item.get('name') or item.get('ip') or item.get('hostname') or '',
+            ip=item.get('ip'),
+            hostname=item.get('hostname'),
+        )
+        for item in items
+    ]
+
+
+def append_history(path: str, results: list[CheckResult]) -> None:
+    """F-06: дописывает строки в CSV."""
+    new_file = not os.path.exists(path)
+    fields = ['timestamp', 'name', 'ip', 'status', 'ms']
+    with open(path, 'a', newline='', encoding='utf-8') as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        if new_file:
+            w.writeheader()
+        for r in results:
+            w.writerow({
+                'timestamp': r.timestamp,
+                'name':      r.name,
+                'ip':        r.address,
+                'status':    r.status,
+                'ms':        r.ms,
+            })
+
+
+def load_last_status(path: str) -> dict[str, str]:
+    """{адрес: последний_статус} из history.csv — для F-08 между запусками."""
+    if not os.path.exists(path):
+        return {}
+    last: dict[str, str] = {}
+    with open(path, encoding='utf-8') as f:
+        for row in csv.DictReader(f):
+            last[row['ip']] = row['status']
+    return last
+
+
+def show_stats(path: str = DEFAULT_HISTORY) -> None:
+    """F-07: % доступности по каждому устройству."""
+    if not os.path.exists(path):
+        print('Истории пока нет:', path)
+        return
+    agg: dict[str, list[int]] = {}
+    with open(path, encoding='utf-8') as f:
+        for row in csv.DictReader(f):
+            key = f"{row.get('name', '')} | {row.get('ip', '')}"
+            s = agg.setdefault(key, [0, 0])
+            s[0] += 1
+            if row.get('status') == 'ONLINE':
+                s[1] += 1
+    print(f'{"Устройство":<40} {"Проверок":>8} {"Онлайн":>7} {"%":>6}')
+    print('-' * 66)
+    for key, (tot, on) in sorted(agg.items()):
+        pct = 100 * on / tot if tot else 0
+        print(f'{key:<40} {tot:>8} {on:>7} {pct:>5.1f}%')
+
+
+def show_history(path: str = DEFAULT_HISTORY) -> None:
+    if not os.path.exists(path):
+        print('Истории пока нет.')
+        return
+    with open(path, encoding='utf-8') as f:
+        print(f.read())
+
+
+# ═══════════════════════ Проверка списка устройств (F-02..F-08) ══════════════
+
+def check_devices(devices: list[Device]) -> list[CheckResult]:
+    """F-02/F-04: проверка списка из конфига. Возвращает список результатов."""
+    ts = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    results: list[CheckResult] = []
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=PING_WORKERS) as ex:
+        futures: dict[concurrent.futures.Future, Device] = {}
+        for d in devices:
+            target = d.ip or d.hostname
+            if target:
+                futures[ex.submit(ping_host, target)] = d
+
+        for f in concurrent.futures.as_completed(futures):
+            d = futures[f]
+            res = f.result()
+            results.append(CheckResult(
+                timestamp=ts,
+                name=d.name or res.hostname or '',
+                address=res.address,
+                status='ONLINE' if res.ok else 'OFFLINE',
+                ms=res.ms or '',
+            ))
+
+    return results
+
+
+def render_results(results: list[CheckResult]) -> None:
+    """F-03: таблица по результатам проверки списка."""
+    print(f'\n{"Имя":<22} {"Адрес":<16} {"Статус":<8} {"мс":>5}')
+    print('-' * 57)
+    for r in sorted(results, key=lambda x: sort_key_ip_or_name(x.address)):
+        print(f'{r.name:<22} {r.address:<16} {r.status:<8} {r.ms:>5}')
+
+
+def report_changes(results: list[CheckResult],
+                   prev_status: dict[str, str]) -> dict[str, str]:
+    """F-08: печатает уведомления при смене статуса. Возвращает новый снимок."""
+    for r in results:
+        p = prev_status.get(r.address)
+        if p and p != r.status:
+            print(f'[!] {r.name} ({r.address}): {p} -> {r.status}')
+    return {r.address: r.status for r in results}
+
+
+def run_checks(devices: list[Device], history_path: str,
+               interval: Optional[int] = None) -> list[CheckResult]:
+    """Однократная (или периодическая) проверка списка.
+
+    Объединяет F-02/F-04/F-06/F-08. Возвращает результаты последнего прогона.
+    Прерывается по Ctrl+C.
+    """
+    prev = load_last_status(history_path)
+    while True:
+        results = check_devices(devices)
+        render_results(results)
+        prev = report_changes(results, prev)
+        append_history(history_path, results)
+
+        if not interval:
+            return results
+        print(f'  ... следующая проверка через {interval} с (Ctrl+C — стоп)')
+        time.sleep(interval)
+
+
+# ═══════════════════════════════ Скан /24 ════════════════════════════════════
+
+def do_scan(local_ip: str, adapter_name: str, prefix: str) -> None:
+    """Однократный скан /24 с шапкой и таблицей."""
+    print(f'Основной адаптер: {adapter_name}')
+    print(f'Локальный IP:    {local_ip}')
+    print(f'Сканирую:        {prefix}.0/24 ... (несколько секунд)\n')
+    render(collect_devices(prefix, local_ip))
+
+
+# ═══════════════════════════ Интерфейс: меню ═════════════════════════════════
+
+MENU_LINES = (
+    '  1. Сканировать сеть /24',
+    '  2. Проверить список из конфига',
+    '  3. Показать историю',
+    '  4. Показать статистику',
+    '  0. Выход',
+)
+
+
+def print_menu() -> None:
+    width = 38
+    top = '╔' + '═' * width + '╗'
+    sep = '╠' + '═' * width + '╣'
+    bot = '╚' + '═' * width + '╝'
+    title = f'LAN Status Monitor  {VERSION}'
+    print('\n' + top)
+    print('║' + title.center(width) + '║')
+    print(sep)
+    for line in MENU_LINES:
+        print('║' + line.ljust(width) + '║')
+    print(bot)
+
+
+def print_empty_config_hint() -> None:
+    print(f'Список пуст. Создайте {DEFAULT_CONFIG} в папке проекта:')
+    print('  [')
+    print('    {"name": "router",  "ip": "192.168.1.1"},')
+    print('    {"name": "nas",     "ip": "192.168.1.10"},')
+    print('    {"name": "printer", "hostname": "hp-laserjet.local"}')
+    print('  ]')
+
+
+def interactive_menu(local_ip: str, adapter_name: str, prefix: str) -> None:
+    while True:
+        print_menu()
+        try:
+            c = input('Выбор: ').strip()
+        except (EOFError, KeyboardInterrupt):
+            print('\nВыход.')
+            return
+
+        if c == '':
+            continue
+        if c == '0':
+            return
+        if c == '1':
+            try:
+                do_scan(local_ip, adapter_name, prefix)
+            except KeyboardInterrupt:
+                print('\nСкан прерван.')
+        elif c == '2':
+            devs = load_devices()
+            if not devs:
+                print_empty_config_hint()
+                continue
+            try:
+                run_checks(devs, DEFAULT_HISTORY)
+            except KeyboardInterrupt:
+                print('\nПроверка прервана.')
+        elif c == '3':
+            show_history()
+        elif c == '4':
+            show_stats()
+        else:
+            print('Не понял выбор.')
+
+
+# ═══════════════════════════ Интерфейс: argparse ═════════════════════════════
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog='main.py',
+        description='LAN Status Monitor — сканер /24 и монитор списка устройств',
+        epilog='Примеры:\n'
+               '  python main.py                        # меню\n'
+               '  python main.py --scan                 # скан /24\n'
+               '  python main.py --check                # проверка из devices.json\n'
+               '  python main.py --check --interval 60  # периодически\n'
+               '  python main.py --stats                # статистика',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument('--version', action='version', version=f'%(prog)s {VERSION}')
+    p.add_argument('--scan',     action='store_true', help='однократный скан /24')
+    p.add_argument('--check',    action='store_true', help='проверить список из --config')
+    p.add_argument('--config',   default=DEFAULT_CONFIG,  metavar='FILE')
+    p.add_argument('--history',  default=DEFAULT_HISTORY, metavar='FILE')
+    p.add_argument('--stats',    action='store_true', help='показать статистику')
+    p.add_argument('--interval', type=int, metavar='SEC', help='периодический режим, сек')
+    return p.parse_args()
+
+
 # ══════════════════════════════ Точка входа ══════════════════════════════════
 
-def main():
+def main() -> None:
     setup_console()
+    args = parse_args()
 
     local_ip, adapter_name = get_local_ip()
     if not local_ip:
         print('Не удалось найти активное сетевое подключение (Wi-Fi/Ethernet).')
         print('Проверьте, что адаптер подключён и у него есть IP и шлюз.')
         return
-
     prefix = '.'.join(local_ip.split('.')[:3])
-    print(f'Основной адаптер: {adapter_name}')
-    print(f'Локальный IP:    {local_ip}')
-    print(f'Сканирую:        {prefix}.0/24 ... (несколько секунд)\n')
 
-    devices = collect_devices(prefix, local_ip)
-    print()
-    render(devices)
+    try:
+        if args.stats:
+            show_stats(args.history)
+            return
 
+        if args.scan:
+            do_scan(local_ip, adapter_name, prefix)
+            return
+
+        if args.check or args.interval:
+            devs = load_devices(args.config)
+            if not devs:
+                print('Список устройств пуст:', args.config)
+                print_empty_config_hint()
+                return
+            run_checks(devs, args.history, args.interval)
+            return
+
+        # без аргументов — интерактивное меню
+        interactive_menu(local_ip, adapter_name, prefix)
+    except KeyboardInterrupt:
+        print('\nОстановлено пользователем.')
 
 
 if __name__ == '__main__':
