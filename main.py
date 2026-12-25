@@ -28,7 +28,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import NamedTuple, Optional
 
 
@@ -115,7 +115,7 @@ class PingResult(NamedTuple):
 # ═══════════════════════════ Кодировка консоли ═══════════════════════════════
 
 def setup_console() -> None:
-    """UTF-8 для консоли — иначе Unicode-рамка развалится в кракозябры."""
+    """UTF-8 для консоли — иначе Unicode-рамка развалится."""
     if sys.platform == 'win32':
         try:
             os.system('chcp 65001 >nul 2>&1')
@@ -238,7 +238,7 @@ def reverse_dns(ip: str, timeout: float = DNS_TIMEOUT) -> Optional[str]:
 
 
 def ping_host(address: str) -> PingResult:
-    """Пингует адрес (IP или hostname).
+    """Пинг адреса (IP или hostname).
 
     Без флага -a: reverse-DNS делаем сами с коротким таймаутом,
     иначе ping «висит» на медленном DNS и не успевает вывести TTL=.
@@ -353,7 +353,7 @@ def is_randomized_mac(mac: Optional[str]) -> bool:
 
 
 def device_label(d: Device) -> str:
-    """Человекочитаемое имя для колонки «Устройство»."""
+    """читаемое имя для колонки «Устройство»."""
     if d.name:
         return d.name
     if not d.mac:
@@ -370,15 +370,15 @@ def ip_key(ip: str) -> tuple[int, ...]:
 def sort_key_ip_or_name(s: str) -> tuple[int, object]:
     """Сортировка по IP, если это IP; иначе — по строке."""
     if IPV4_RE.match(s):
-        return (0, ip_key(s))
-    return (1, s)
+        return 0, ip_key(s)
+    return 1, s
 
 
 # ══════════════════════════════ Отрисовка таблицы ════════════════════════════
 
 INNER = 80
 COLS_BASE = [(3, 'right'), (18, 'left'), (16, 'left'), (8, 'center'), (5, 'right')]
-WEIGHTS   = [0, 2, 1, 0, 0]      # № Устр Адрес Стат мс — «жадность» колонок
+WEIGHTS   = [0, 2, 1, 0, 0]      # № Устройство Адрес Стат мс — «жадность» колонок
 
 
 def _distribute(inner: int, cols: list[tuple[int, str]]) -> list[tuple[int, str]]:
