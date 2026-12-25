@@ -174,12 +174,32 @@ def _route_default_metrics() -> dict[str, int]:
     return metrics
 
 
-def get_local_ip() -> tuple[Optional[str], Optional[str]]:
-    """Возвращает (ip, имя_адаптера) основного физического интерфейса.
+def _get_local_ip_linux() -> tuple[Optional[str], Optional[str]]:
+    """Linux: IP берём из `ip route get 1.1.1.1` (строка «src X.X.X.X»)."""
+    try:
+        out = subprocess.run(
+            ['ip', 'route', 'get', '1.1.1.1'],
+            capture_output=True, text=True, timeout=3,
+        ).stdout
+        m = re.search(r'\bsrc\s+(\d{1,3}(?:\.\d{1,3}){3})', out)
+        if m:
+            return m.group(1), 'default'
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+    # fallback: адрес хоста
+    try:
+        ip = socket.gethostbyname(socket.gethostname())
+        if not ip.startswith(('127.', '169.254.')):
+            return ip, 'hostname'
+    except socket.gaierror:
+        pass
+    return None, None
 
-    Отбрасывает VPN и виртуальные адаптеры, а из оставшихся выбирает
-    тот, у которого наименьшая метрика в таблице маршрутов по умолчанию.
-    """
+
+def get_local_ip() -> tuple[Optional[str], Optional[str]]:
+    if sys.platform != 'win32':
+        return _get_local_ip_linux()
+    
     out = run_cmd(['ipconfig', '/all'])
     candidates: list[tuple[str, str]] = []
 
@@ -247,15 +267,22 @@ def reverse_dns(ip: str, timeout: float = DNS_TIMEOUT) -> Optional[str]:
 def ping_host(address: str) -> PingResult:
     """Пинг адреса (IP или hostname).
 
-    Без флага -a: reverse-DNS делаем сами с коротким таймаутом,
-    иначе ping «висит» на медленном DNS и не успевает вывести TTL=.
+    Windows: ping -n 1 -w <ms>
+    Linux/macOS: ping -c 1 -W <sec>
+    Без флага -a / -n: reverse-DNS делаем сами с коротким таймаутом.
     Reverse-DNS вызывается только если адрес — IP.
     """
-    out = run_cmd(
-        ['ping', '-n', '1', '-w', str(PING_TIMEOUT_MS), address],
-        timeout=PING_TIMEOUT_MS // 1000 + 2,
-    )
-    if 'TTL=' not in out.upper():
+    if sys.platform == 'win32':
+        cmd = ['ping', '-n', '1', '-w', str(PING_TIMEOUT_MS), address]
+        timeout = PING_TIMEOUT_MS // 1000 + 2
+    else:
+        # В Linux -W в секундах; округляем вверх, чтобы 500 мс → 1 с
+        sec = max(1, (PING_TIMEOUT_MS + 999) // 1000)
+        cmd = ['ping', '-c', '1', '-W', str(sec), address]
+        timeout = sec + 2
+
+    out = run_cmd(cmd, timeout=timeout)
+    if 'TTL=' not in out.upper() and 'ttl=' not in out:
         return PingResult(address, False, None, None)
 
     m = TIME_RE.search(out)
