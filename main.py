@@ -130,13 +130,20 @@ def setup_console() -> None:
 # ═══════════════════════════ Системные команды ══════════════════════════════
 
 def run_cmd(args: list[str], timeout: int = 10) -> str:
-    """Запускает команду и возвращает stdout в cp866 (OEM русской Windows)."""
+    """Запускает команду и возвращает stdout.
+
+    Windows: OEM-кодировка cp866 (русская консоль).
+    Linux/macOS: utf-8 (локаль).
+    """
     try:
         r = subprocess.run(
             args, capture_output=True, timeout=timeout,
             creationflags=CREATE_NO_WINDOW,
         )
-        return r.stdout.decode('cp866', errors='replace') if r.stdout else ''
+        if not r.stdout:
+            return ''
+        enc = 'cp866' if sys.platform == 'win32' else 'utf-8'
+        return r.stdout.decode(enc, errors='replace')
     except (subprocess.TimeoutExpired, FileNotFoundError):
         return ''
 
